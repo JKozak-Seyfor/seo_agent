@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import List, Optional
+from typing import List
 
 import requests
 import streamlit as st
@@ -44,8 +44,31 @@ def parse_seed_links(text: str) -> List[str]:
     if not text or not text.strip():
         return []
 
-    # Split on newlines, commas, or whitespace
-    raw = re.split(r"[\n,\s]+", text.strip())
+    # Split on newlines, commas, or semicolons
+    raw = re.split(r"[\n,;]+", text.strip())
+    cleaned: List[str] = []
+    seen = set()
+    for item in raw:
+        item = item.strip()
+        if not item:
+            continue
+        if item not in seen:
+            cleaned.append(item)
+            seen.add(item)
+    return cleaned
+
+
+def parse_keywords(text: str) -> List[str]:
+    """
+    Accepts:
+      - one keyword per line, or
+      - comma-separated, or
+      - semicolon-separated
+    Returns a cleaned list, preserving order and removing empties/duplicates.
+    """
+    if not text or not text.strip():
+        return []
+    raw = re.split(r"[\n,;]+", text.strip())
     cleaned: List[str] = []
     seen = set()
     for item in raw:
@@ -86,8 +109,23 @@ with st.sidebar:
 
 st.markdown("### Article request")
 
+# Note: replaced single keyword input with a multi-keyword text area.
+st.markdown(
+    "Enter keywords (one per line or comma-separated). "
+    "The first keyword will be used as the primary keyword. "
+    "If you prefer, check 'Send full keywords array' to include all keywords explicitly."
+)
+
 with st.form("job_form", clear_on_submit=False):
-    keyword = st.text_input("keyword (string)", placeholder="e.g. internal linking best practices")
+    keywords_text = st.text_area(
+        "keywords (one per line or comma-separated)",
+        placeholder="Primary keyword on first line, optional secondary keywords on following lines or comma-separated.",
+        height=100,
+    )
+
+    send_full_array = st.checkbox("Send full keywords array (include `keywords` array in payload)", value=False)
+
+    # Legacy single-line inputs (kept for compatibility and clarity)
     language = st.text_input("language (string)", placeholder=LANGUAGE_PLACEHOLDER)
     audience = st.text_input("audience (string)", placeholder="e.g. SMB accountants, developers, marketers…")
 
@@ -113,11 +151,27 @@ with st.form("job_form", clear_on_submit=False):
 
     submitted = st.form_submit_button("Send to webhook")
 
-# Validate and build payload
+# Parse keywords & seed links
+keywords = parse_keywords(keywords_text)
 seed_links = parse_seed_links(seed_links_text)
 
+# Build payload keyword fields
+payload_keyword_fields = {}
+if keywords:
+    # Always include 'keyword' for backward compatibility (primary = first)
+    payload_keyword_fields["keyword"] = keywords[0]
+    if len(keywords) > 1:
+        payload_keyword_fields["secondary_keywords"] = keywords[1:]
+    if send_full_array:
+        # Also include the full keywords array for agents that understand it
+        payload_keyword_fields["keywords"] = keywords
+else:
+    # no keywords entered; keep keyword empty (Agent 0 validation will catch this)
+    payload_keyword_fields["keyword"] = ""
+
+# Build payload
 payload = {
-    "keyword": keyword.strip() if keyword else "",
+    "keyword": payload_keyword_fields.get("keyword", ""),
     "language": language.strip() if language else "",
     "audience": audience.strip() if audience else "",
     "tone": tone,
@@ -125,16 +179,22 @@ payload = {
     "intent": intent,
     "brand_notes": brand_notes.strip() if brand_notes else "",
 }
+# merge optional keyword-related fields
+if "secondary_keywords" in payload_keyword_fields:
+    payload["secondary_keywords"] = payload_keyword_fields["secondary_keywords"]
+if "keywords" in payload_keyword_fields and send_full_array:
+    payload["keywords"] = payload_keyword_fields["keywords"]
+
 if seed_links:
     payload["seed_links"] = seed_links
 
-# UX: preflight warnings
+# UX: preflight warnings and validation
 errors: List[str] = []
 if submitted:
     if not webhook_url or not webhook_url.strip():
         errors.append("Webhook URL is required (paste it in the sidebar).")
     if not payload["keyword"]:
-        errors.append("keyword is required.")
+        errors.append("keyword is required (enter at least one keyword).")
     if not payload["language"]:
         errors.append("language is required.")
     # Optional gentle check for links
